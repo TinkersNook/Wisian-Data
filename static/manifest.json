@@ -1,0 +1,48 @@
+{
+  "generated": "2026-11-19T11:34:19Z",
+  "source": "Bus Open Data Service (Open Government Licence v3.0) and NaPTAN",
+  "files": [
+    {
+      "name": "South East.map.bus",
+      "map": "South East.map",
+      "bytes": 877243,
+      "sha256": "d5e1a8d219e60217844f1b8a8dceff335cb6289f866cd68e1d2cb75520e78c19",
+      "stops": 13423,
+      "linePieces": 10663,
+      "area": {
+        "south": 50.708255,
+        "west": -0.157446,
+        "north": 51.474469,
+        "east": 1.46757
+      }
+    },
+    {
+      "name": "South East.map.bus.lines",
+      "map": "South East.map",
+      "bytes": 691389,
+      "sha256": "9dd6db686f3422131a86b19b5a468f0174e2cc8294f34d34e6ef9c0609883b9e",
+      "stops": 13423,
+      "linePieces": 10663,
+      "area": {
+        "south": 50.708255,
+        "west": -0.157446,
+        "north": 51.474469,
+        "east": 1.46757
+      }
+    },
+    {
+      "name": "South East.map.bus.routes",
+      "map": "South East.map",
+      "bytes": 3386945,
+      "sha256": "12525f562032ca9e86b13090169e52606442dbc331343e6b2f5832daa2a09706",
+      "stops": 13423,
+      "linePieces": 10663,
+      "area": {
+        "south": 50.708255,
+        "west": -0.157446,
+        "north": 51.474469,
+        "east": 1.46757
+      }
+    }
+  ]
+}

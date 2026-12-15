@@ -1,0 +1,21 @@
+{
+  "generated": "2026-11-24T10:47:37Z",
+  "source": "OpenStreetMap contributors (ODbL)",
+  "files": [
+    {
+      "name": "national.rail.ways",
+      "bytes": 9093588,
+      "sha256": "8e087efbd592a059ec0497612acb0caea39b727d01e2adcd37a3b393c31046bf"
+    },
+    {
+      "name": "national.rail.st",
+      "bytes": 92971,
+      "sha256": "58f8beedcb63b7a15f0502d537fedac386d77e0373defda9129653c5fd4a15cf"
+    },
+    {
+      "name": "national.rail.tube",
+      "bytes": 315915,
+      "sha256": "bf227c3d0835caead08e0a8346eb17f451a7bbaaf05e7bd56934d04333c555f4"
+    }
+  ]
+}
