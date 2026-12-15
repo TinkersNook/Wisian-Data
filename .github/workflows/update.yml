@@ -1,0 +1,59 @@
+name: Update data
+
+on:
+  schedule:
+    - cron: "20 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: cache
+          key: naptan-${{ github.run_id }}
+          restore-keys: naptan-
+      - name: Build the data
+        id: build
+        continue-on-error: true
+        env:
+          RDM_KEY: ${{ secrets.RDM_KEY }}
+          PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+        run: python update.py
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - name: Publish
+        id: deploy
+        uses: actions/deploy-pages@v4
+      - name: Record the run so the schedule is not switched off for inactivity
+        run: |
+          date -u +%F > last-run.txt
+          git config user.name "data-job"
+          git config user.email "data-job@users.noreply.github.com"
+          git add last-run.txt
+          git diff --cached --quiet || (git commit -m "Daily run $(cat last-run.txt)" && git push)
+      - name: Report a failed build
+        if: steps.build.outcome == 'failure'
+        run: |
+          echo "The data build reported errors; see the Build the data step above and site/status.json."
+          exit 1
