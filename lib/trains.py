@@ -19,6 +19,7 @@ LONDON = ["London Victoria", "London Euston", "London Kings Cross", "London St P
           "City Thameslink", "London Charing Cross", "London Cannon Street", "London Waterloo", "London Bridge", "London Paddington",
           "London Marylebone", "London Blackfriars", "London Waterloo East", "Moorgate", "London Fenchurch Street", "Farringdon"]
 SCHEDULE = re.compile(r'<schedule ([^>]*)>(.*?)</schedule>', re.S)
+JOURNEY = re.compile(r'<Journey ([^>]*)>(.*?)</Journey>', re.S)
 CALL = re.compile(r'<(?:\w+:)?(OR|IP|DT) tpl="(\w+)"([^>]*)/>')
 
 
@@ -33,11 +34,11 @@ def mins(s):
 
 
 def read_snapshot(path):
-    """The passenger trains of one snapshot: [(service date, operator, ((tiploc, arrive, depart), ...))]. Times are minutes after
+    """The passenger trains of one snapshot (or of a Darwin timetable file, whose trains are Journey elements): [(service date, operator, ((tiploc, arrive, depart), ...))]. Times are minutes after
     midnight of the service date; a stop with a public time only (no working-only stops) and not cancelled."""
     text = read_text(path)
     out = []
-    for sm in SCHEDULE.finditer(text):
+    for sm in (JOURNEY if "<Journey " in text[:200000] else SCHEDULE).finditer(text):
         attrs, body = sm.groups()
         if 'isPassengerSvc="false"' in attrs: continue
         cat = re.search(r'trainCat="(\w+)"', attrs)
@@ -62,10 +63,11 @@ def read_snapshot(path):
     return out
 
 
-def main_date(trains):
-    """The service date a snapshot is about: the one most of its trains run on (the others are overnight trains spilling over)."""
+def full_dates(trains):
+    """The service dates a file really covers: those with at least half as many trains as its busiest date (a snapshot has one;
+    a timetable file has two; the rest are trains spilling over from a neighbouring day)."""
     c = collections.Counter(d for d, _, _ in trains)
-    return c.most_common(1)[0][0] if c else None
+    return {d for d, n in c.items() if c and n * 2 >= max(c.values())}
 
 
 def osgb_to_wgs84(e, n):
@@ -170,29 +172,35 @@ def read_timetable(path, stations):
     return groups
 
 
-def build(snapshots, naptan_path, previous, out_path, keep_days=KEEP_DAYS):
+def build(snapshots, naptan_path, previous, out_path, keep_days=KEEP_DAYS, fill=()):
     """Writes [out_path] from the snapshot files [snapshots] and the [previous] timetable file (or None); returns a report dict.
-    A snapshot replaces the previous trains of its own date only."""
+    A snapshot replaces the previous trains of its own date only. Files in [fill] (Darwin timetable files) only supply dates that
+    nothing else has."""
     st = Stations(naptan_path)
     groups = read_timetable(previous, st) if previous and os.path.exists(previous) else {}
     unmatched = collections.Counter(); unmatched_toc = collections.defaultdict(collections.Counter)
     replaced = []
-    for path in snapshots:
+    def add(path, only_new):
         trains = read_snapshot(path)
-        day = main_date(trains)
-        if not day: continue
-        for g in groups.values(): g.discard(day)
-        n = 0
+        days = full_dates(trains)
+        if only_new:
+            held = {d for g in groups.values() for d in g}
+            days -= held
+        if not days: return
+        for g in groups.values(): g.difference_update(days)
+        n = collections.Counter()
         for d, toc, stops in trains:
-            if d != day: continue
+            if d not in days: continue
             mapped = []
             for tpl, a, dep in stops:
                 k = st.of(tpl)
                 if k is None: unmatched[tpl] += 1; unmatched_toc[tpl][toc] += 1; continue
                 mapped.append((k, a, dep))
             if len(mapped) < 2: continue
-            groups.setdefault((toc, tuple(mapped)), set()).add(day); n += 1
-        replaced.append((day, n))
+            groups.setdefault((toc, tuple(mapped)), set()).add(d); n[d] += 1
+        replaced.extend(sorted(n.items()))
+    for path in snapshots: add(path, False)
+    for path in fill: add(path, True)
     groups = {k: v for k, v in groups.items() if v}
     per = collections.Counter(d for v in groups.values() for d in v)
     if not per: raise RuntimeError("no trains were found")
