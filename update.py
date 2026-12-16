@@ -4,7 +4,7 @@ Train times come from the Darwin snapshot of each day (RDM_KEY secret); the bus 
 The site is always completed from what is already published, so a failed step never removes data from the address;
 the job then exits with an error so that GitHub sends a failure email.
 """
-import os, sys, json, time, shutil, hashlib, datetime, urllib.request, urllib.error, traceback
+import os, sys, json, time, glob, shutil, hashlib, datetime, urllib.request, urllib.error, traceback
 
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, "lib"))
@@ -96,7 +96,9 @@ def build_trains():
     if not got:
         raise RuntimeError(fatal or "no snapshots fetched")
     out = os.path.join(WORK, TT)
-    rep = trains.build(sorted(got), nap, prev if have_prev else None, out)
+    seeds = sorted(glob.glob(os.path.join(here, "seed", "*_v8.xml.gz")))
+    rep = trains.build(sorted(got), nap, prev if have_prev else None, out, fill=seeds)
+    rep["seedFiles"] = len(seeds)
     if rep["stations"] < 1500 or max(rep["trainsPerDay"].values()) < 8000:
         raise RuntimeError("the new timetable looks incomplete (%d stations, %s trains per day)" % (rep["stations"], rep["trainsPerDay"]))
     status["trains"] = rep
