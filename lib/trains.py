@@ -184,10 +184,10 @@ def read_timetable(path, stations):
     return groups
 
 
-def build(snapshots, naptan_path, previous, out_path, keep_days=KEEP_DAYS, fill=(), complete=()):
+def build(snapshots, naptan_path, previous, out_path, keep_days=KEEP_DAYS, fill=()):
     """Writes [out_path] from [snapshots] (one list of snapshot files per set of snapshots that together make up a day) and the [previous]
-    timetable file (or None); returns a report dict. A set of snapshots replaces the previous trains of its own date only. Files in [fill] (Darwin timetable files, which hold whole days)
-    supply every date they cover except those in [complete]."""
+    timetable file (or None); returns a report dict. A set of snapshots replaces the previous trains of its own date only. Files in [fill] (Darwin timetable files) only supply dates that
+    nothing else has."""
     st = Stations(naptan_path)
     groups = read_timetable(previous, st) if previous and os.path.exists(previous) else {}
     unmatched = collections.Counter(); unmatched_toc = collections.defaultdict(collections.Counter)
@@ -195,7 +195,9 @@ def build(snapshots, naptan_path, previous, out_path, keep_days=KEEP_DAYS, fill=
     def add(paths, only_new):
         trains = read_snapshots(paths if isinstance(paths, (list, tuple)) else [paths])
         days = full_dates(trains)
-        if only_new: days -= set(complete)
+        if only_new:
+            held = {d for g in groups.values() for d in g}
+            days -= held
         if not days: return
         for g in groups.values(): g.difference_update(days)
         n = collections.Counter()
