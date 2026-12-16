@@ -99,7 +99,7 @@ def build_trains():
     status["snapshots"] = tried
     out = os.path.join(WORK, TT)
     seeds = sorted(glob.glob(os.path.join(here, "seed", "*_v8.xml.gz")))
-    rep = trains.build(groups, nap, prev if have_prev else None, out, fill=seeds)
+    rep = trains.build(groups, nap, prev if have_prev else None, out, fill=seeds, complete=complete | newly)
     status["completeDays"] = sorted(((complete - {d for d, _ in rep["added"]}) | newly | {d for d, _ in rep["filled"]}) & set(rep["trainsPerDay"]))
     rep["seedFiles"] = len(seeds)
     if rep["stations"] < 1500 or max(rep["trainsPerDay"].values()) < 8000:
