@@ -10,6 +10,9 @@ import os, sys, json, time, glob, shutil, hashlib, datetime, subprocess, urllib.
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, "lib"))
 import rdm, trains
+import inspect
+if "complete" not in inspect.signature(trains.build).parameters:
+    sys.exit("lib/trains.py is older than update.py: upload every file of the job together (update.py and all of lib/)")
 
 SITE = os.path.join(here, "site")
 WORK = os.path.join(here, "work")
