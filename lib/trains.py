@@ -33,11 +33,12 @@ def mins(s):
     return int(p[0]) * 60 + int(p[1]) + (1 if len(p) > 2 and int(p[2]) > 0 else 0)
 
 
-def read_snapshot(path):
-    """The passenger trains of one snapshot (or of a Darwin timetable file, whose trains are Journey elements): [(service date, operator, ((tiploc, arrive, depart), ...))]. Times are minutes after
-    midnight of the service date; a stop with a public time only (no working-only stops) and not cancelled."""
+def _parse(path):
+    """The passenger trains of one snapshot (or of a Darwin timetable file, whose trains are Journey elements) as (run id, service date,
+    operator, ((tiploc, arrive, depart), ...)). Times are minutes after midnight of the service date; only stops with a public time and
+    not cancelled. The stops are None for a train left with fewer than two."""
     text = read_text(path)
-    out = []
+    n = 0
     for sm in (JOURNEY if "<Journey " in text[:200000] else SCHEDULE).finditer(text):
         attrs, body = sm.groups()
         if 'isPassengerSvc="false"' in attrs: continue
@@ -45,6 +46,9 @@ def read_snapshot(path):
         if cat and cat.group(1) in NOT_TRAIN: continue
         ssd = re.search(r'ssd="([\d-]+)"', attrs)
         if not ssd: continue
+        rid = re.search(r'\brid="(\w+)"', attrs)
+        n += 1
+        rid = rid.group(1) if rid else "n%d" % n
         toc = (re.search(r'\btoc="(\w+)"', attrs) or [0, "??"])[1]
         stops, last, off = [], -1, 0
         for m in CALL.finditer(body):
@@ -59,8 +63,16 @@ def read_snapshot(path):
                 if v < last - 1: off += 1440; v += 1440
                 last = v; t.append(v)
             stops.append((m.group(2), t[0], t[1]))
-        if len(stops) >= 2: out.append((ssd.group(1), toc, tuple(stops)))
-    return out
+        yield rid, ssd.group(1), toc, (tuple(stops) if len(stops) >= 2 else None)
+
+
+def read_snapshots(paths):
+    """The passenger trains of several snapshots, oldest first, as [(service date, operator, stops)]. A snapshot holds only some of a day's
+    trains (those Darwin has loaded and not yet dropped), so the snapshots of one day are combined; a train in several is taken from the newest."""
+    trains = {}
+    for path in paths:
+        for rid, ssd, toc, stops in _parse(path): trains[rid] = (ssd, toc, stops)
+    return [(d, toc, stops) for d, toc, stops in trains.values() if stops]
 
 
 def full_dates(trains):
@@ -173,15 +185,15 @@ def read_timetable(path, stations):
 
 
 def build(snapshots, naptan_path, previous, out_path, keep_days=KEEP_DAYS, fill=()):
-    """Writes [out_path] from the snapshot files [snapshots] and the [previous] timetable file (or None); returns a report dict.
-    A snapshot replaces the previous trains of its own date only. Files in [fill] (Darwin timetable files) only supply dates that
+    """Writes [out_path] from [snapshots] (one list of snapshot files per set of snapshots that together make up a day) and the [previous]
+    timetable file (or None); returns a report dict. A set of snapshots replaces the previous trains of its own date only. Files in [fill] (Darwin timetable files) only supply dates that
     nothing else has."""
     st = Stations(naptan_path)
     groups = read_timetable(previous, st) if previous and os.path.exists(previous) else {}
     unmatched = collections.Counter(); unmatched_toc = collections.defaultdict(collections.Counter)
-    replaced = []
-    def add(path, only_new):
-        trains = read_snapshot(path)
+    replaced, filled = [], []
+    def add(paths, only_new):
+        trains = read_snapshots(paths if isinstance(paths, (list, tuple)) else [paths])
         days = full_dates(trains)
         if only_new:
             held = {d for g in groups.values() for d in g}
@@ -198,8 +210,8 @@ def build(snapshots, naptan_path, previous, out_path, keep_days=KEEP_DAYS, fill=
                 mapped.append((k, a, dep))
             if len(mapped) < 2: continue
             groups.setdefault((toc, tuple(mapped)), set()).add(d); n[d] += 1
-        replaced.extend(sorted(n.items()))
-    for path in snapshots: add(path, False)
+        (filled if only_new else replaced).extend(sorted(n.items()))
+    for paths in snapshots: add(paths, False)
     for path in fill: add(path, True)
     groups = {k: v for k, v in groups.items() if v}
     per = collections.Counter(d for v in groups.values() for d in v)
@@ -247,7 +259,7 @@ def build(snapshots, naptan_path, previous, out_path, keep_days=KEEP_DAYS, fill=
         f.writelines(lines)
         for a, b, m, kind in links: f.write("L\t%d\t%d\t%d\t%s\n" % (a, b, m, kind))
     return {"generated": gen, "firstDay": d0.isoformat(), "days": days, "newest": newest.isoformat(), "stations": len(order), "trains": len(groups),
-            "trainsPerDay": {d: per[d] for d in sorted(keep)}, "added": replaced,
+            "trainsPerDay": {d: per[d] for d in sorted(keep)}, "added": replaced, "filled": filled,
             "unmatched": [{"tiploc": t, "stops": n, "operators": dict(unmatched_toc[t])} for t, n in unmatched.most_common(40)],
             "unmatchedTotal": sum(unmatched.values())}
 

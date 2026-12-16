@@ -9,7 +9,6 @@ API = os.environ.get("SNAP_API", "https://api1.raildata.org.uk/1010-darwin-real-
 UA = "RDG"
 GAP = float(os.environ.get("SNAP_GAP", "1.5"))
 PAUSE = float(os.environ.get("SNAP_PAUSE", "5"))
-POLL = float(os.environ.get("SNAP_POLL", "60"))
 _last = [0.0]
 
 
@@ -78,19 +77,16 @@ def download(link, path, tries=3):
         time.sleep(2 * PAUSE * (attempt + 1))
 
 
-def fetch(key, date, hours, path, wait_minutes=0):
-    """Downloads the snapshot of [date] at the first of [hours] that is available into [path]; returns the hour used.
-    With [wait_minutes] it keeps retrying the first hour for that long, because a new snapshot takes a few minutes to appear."""
-    deadline = time.time() + wait_minutes * 60
-    reasons = []
+def fetch_day(key, date, hours, folder):
+    """Downloads the snapshots of [date] at each of [hours] into [folder]; returns (the files, oldest first, and the hours that could not be fetched).
+    Stops early when the first hours are all refused, which means the day is older than the API keeps."""
+    paths, missing = [], []
     for h in hours:
-        while True:
-            try:
-                link = request_link(key, date, h)
-                download(link, path)
-                return h
-            except NotAvailable as e:
-                if time.time() < deadline and h == hours[0]:
-                    time.sleep(POLL); continue
-                reasons.append("%s %02d:00: %s" % (date, h, e)); break
-    raise NotAvailable("; ".join(reasons))
+        path = os.path.join(folder, "snap-%s-%02d.xml.gz" % (date, h))
+        try:
+            download(request_link(key, date, h), path)
+            paths.append(path)
+        except NotAvailable as e:
+            missing.append({"hour": h, "why": str(e)[:150]})
+            if not paths and len(missing) >= 3: break
+    return paths, missing

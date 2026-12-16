@@ -15,6 +15,8 @@ WORK = os.path.join(here, "work")
 CACHE = os.path.join(here, "cache")
 NAPTAN_URLS = ["https://naptan.api.dft.gov.uk/v1/access-nodes?dataFormat=csv"]
 TT = "national.rail.tt"
+SNAP_DAYS = int(os.environ.get("SNAP_DAYS", "3"))
+MIN_HOURS = int(os.environ.get("SNAP_MIN_HOURS", "20"))
 KEY = os.environ.get("RDM_KEY", "").strip()
 PAGES = os.environ.get("PAGES_URL", "").rstrip("/")
 today = datetime.date.fromisoformat(os.environ["WD_TODAY"]) if os.environ.get("WD_TODAY") else datetime.datetime.now(datetime.timezone.utc).date()
@@ -75,35 +77,36 @@ def build_trains():
     status["previousDays"] = sorted(held)
     if not KEY: raise RuntimeError("RDM_KEY is not set")
     os.makedirs(WORK, exist_ok=True)
-    got, tried = [], []
-    def fetch(day, hours, wait):
-        path = os.path.join(WORK, "snap-%s.xml.gz" % day)
-        h = rdm.fetch(KEY, day.isoformat(), hours, path, wait)
-        got.append(path); return h
-    fatal = None
-    try:
-        h = fetch(today, (3, 2, 1), float(os.environ.get("SNAP_WAIT", "20"))); status["todaySnapshotHour"] = h
-    except rdm.NotAvailable as e:
-        fatal = "today's snapshot could not be fetched: %s" % e
-    for back in range(1, trains.KEEP_DAYS):
-        day = today - datetime.timedelta(days=back)
-        if day.isoformat() in held: continue
+    complete = set()
+    if PAGES:
         try:
-            h = fetch(day, (3, 2), 0); tried.append({"date": day.isoformat(), "fetched": True, "hour": h})
-        except rdm.NotAvailable as e:
-            tried.append({"date": day.isoformat(), "fetched": False, "why": str(e)[:300]})
-    status["backfill"] = tried
-    if not got:
-        raise RuntimeError(fatal or "no snapshots fetched")
+            sp = os.path.join(WORK, "previous-status.json")
+            if get(PAGES + "/status.json", sp): complete = set(json.load(open(sp, encoding="utf-8")).get("completeDays", [])) & held
+        except Exception as e: status["notes"].append("could not read the published status: %s" % e)
+    # A snapshot holds only part of a day's trains, so a day is built from all 24 hourly snapshots of that day. Only finished days (yesterday
+    # and the days before it, as far back as the API keeps) are used; a day counts as complete when at least MIN_HOURS hours were fetched.
+    groups, fetched, tried, newly, fatal = [], [], [], set(), None
+    for back in range(1, SNAP_DAYS + 1):
+        day = (today - datetime.timedelta(days=back)).isoformat()
+        if day in complete: continue
+        paths, missing = rdm.fetch_day(KEY, day, range(24), WORK)
+        tried.append({"date": day, "hours": len(paths), "missing": missing[:6]})
+        log("snapshots of", day, ":", len(paths), "of 24 hours")
+        fetched.extend(paths)
+        if paths and (len(paths) >= MIN_HOURS or day not in held): groups.append(paths)
+        if len(paths) >= MIN_HOURS: newly.add(day)
+        elif back == 1: fatal = "only %d of 24 hourly snapshots of %s could be fetched" % (len(paths), day)
+    status["snapshots"] = tried
     out = os.path.join(WORK, TT)
     seeds = sorted(glob.glob(os.path.join(here, "seed", "*_v8.xml.gz")))
-    rep = trains.build(sorted(got), nap, prev if have_prev else None, out, fill=seeds)
+    rep = trains.build(groups, nap, prev if have_prev else None, out, fill=seeds)
+    status["completeDays"] = sorted(((complete - {d for d, _ in rep["added"]}) | newly | {d for d, _ in rep["filled"]}) & set(rep["trainsPerDay"]))
     rep["seedFiles"] = len(seeds)
     if rep["stations"] < 1500 or max(rep["trainsPerDay"].values()) < 8000:
         raise RuntimeError("the new timetable looks incomplete (%d stations, %s trains per day)" % (rep["stations"], rep["trainsPerDay"]))
     status["trains"] = rep
     shutil.copy(out, os.path.join(SITE, TT))
-    for g in got: os.remove(g)
+    for f in fetched: os.remove(f)
     if fatal: raise RuntimeError(fatal)
 
 
