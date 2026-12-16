@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "20 3 * * *"
   workflow_dispatch:
+    inputs:
+      buses:
+        description: "Rebuild the bus data now (otherwise it is rebuilt when the published bus data is a week old)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -17,16 +22,16 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         with:
           path: cache
           key: naptan-${{ github.run_id }}
@@ -36,15 +41,17 @@ jobs:
         continue-on-error: true
         env:
           RDM_KEY: ${{ secrets.RDM_KEY }}
+          BODS_KEY: ${{ secrets.BODS_KEY }}
+          BUS_FORCE: ${{ inputs.buses }}
           PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
         run: python update.py
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: site
       - name: Publish
         id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
       - name: Record the run so the schedule is not switched off for inactivity
         run: |
           date -u +%F > last-run.txt
