@@ -99,6 +99,7 @@ def build_trains():
             sp = os.path.join(WORK, "previous-status.json")
             if get(PAGES + "/status.json", sp): complete = set(json.load(open(sp, encoding="utf-8")).get("completeDays", [])) & held
         except Exception as e: status["notes"].append("could not read the published status: %s" % e)
+    status["completeDays"] = sorted(complete)     # kept in the report even when a later step fails
     # A snapshot holds only part of a day's trains, so a day is built from all 24 hourly snapshots of that day. Only finished days (yesterday
     # and the days before it, as far back as the API keeps) are used; a day counts as complete when at least MIN_HOURS hours were fetched.
     groups, fetched, tried, newly, fatal = [], [], [], set(), None
