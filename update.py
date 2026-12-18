@@ -1,7 +1,8 @@
 """Daily data job: builds the folder that is published as the data address of the app.
 
 Train times come from the Darwin snapshots of each finished day (RDM_KEY secret). Bus stops, routes and lines are built about weekly from the
-Bus Open Data Service timetables of all Great Britain (BODS_KEY secret); the track files are copied from static/.
+Bus Open Data Service timetables of all Great Britain (BODS_KEY secret). The track, station and Underground files are rebuilt from the
+Mapsforge Great Britain map when that map has changed and the published files are at least four weeks old; static/ holds the first copies.
 The site is always completed from what is already published, so a failed step never removes data from the address;
 the job then exits with an error so that GitHub sends a failure email.
 """
@@ -32,6 +33,16 @@ BUS_MIN_STOPS = {"great-britain.map": 100000, "South East.map": 5000}   # fewer 
 BUS_MIN_SCALE = float(os.environ.get("BUS_MIN_SCALE", "1"))
 BUS_SUFFIXES = (".bus", ".bus.lines", ".bus.routes")
 BUS_FILES = [n + x for n in BUS_AREAS for x in BUS_SUFFIXES]
+# The track, station and Underground files are read from the Mapsforge Great Britain map (the one the app offers). They are rebuilt only when the
+# map has changed since the published files were made and those are TRACK_KEEP old, and not in a run that rebuilds the bus data (the next run does it).
+TRACK_URLS = [os.environ["TRACK_MAP_URL"]] if os.environ.get("TRACK_MAP_URL") else [
+    "https://ftp-stud.hs-esslingen.de/pub/Mirrors/download.mapsforge.org/maps/v5/europe/great-britain.map",
+    "https://download.mapsforge.org/maps/v5/europe/great-britain.map"]
+TRACK_FORCE = os.environ.get("TRACK_FORCE", "") == "true"
+TRACK_KEEP = datetime.timedelta(days=float(os.environ.get("TRACK_KEEP_DAYS", "28")))
+TRACK_FILES = ["national.rail.ways", "national.rail.st", "national.rail.tube"]
+TRACK_MIN = {"national.rail.ways": 60000, "national.rail.st": 2000, "national.rail.tube": 1000}   # lines per file below which the map was not read properly
+TRACK_MIN_SCALE = float(os.environ.get("TRACK_MIN_SCALE", "1"))
 KEY = os.environ.get("RDM_KEY", "").strip()
 PAGES = os.environ.get("PAGES_URL", "").rstrip("/")
 today = datetime.date.fromisoformat(os.environ["WD_TODAY"]) if os.environ.get("WD_TODAY") else datetime.datetime.now(datetime.timezone.utc).date()
@@ -198,6 +209,94 @@ def build_buses():
             status["notes"].append("used the bus files in static/")
 
 
+def read_published(name):
+    """A published JSON file of the data address, or None when there is none yet or it cannot be read."""
+    if not PAGES: return None
+    try:
+        p = os.path.join(WORK, "previous-" + name)
+        return json.load(open(p, encoding="utf-8")) if get(PAGES + "/" + name, p) else None
+    except Exception as e:
+        status["notes"].append("could not read the published %s: %s" % (name, e)); return None
+
+
+def map_head():
+    """What the map server says about the Great Britain map (modified date and size), from the first address that answers."""
+    why = []
+    for u in TRACK_URLS:
+        try:
+            req = urllib.request.Request(u, method="HEAD", headers={"User-Agent": "wisian-data-job"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return {"url": u, "lastModified": r.headers.get("Last-Modified", ""), "bytes": int(r.headers.get("Content-Length") or 0)}
+        except Exception as e:
+            why.append("%s: %s" % (u, e))
+    raise RuntimeError("the map server did not answer (%s)" % "; ".join(why))
+
+
+def track_fetch(prev):
+    """Copies the track files listed in the published rail.json [prev] into the site, checked against their checksums. True when all were there."""
+    if not (PAGES and prev): return False
+    try:
+        listed = {e["name"]: e for e in prev.get("files", [])}
+        if any(n not in listed for n in TRACK_FILES): return False
+        for n in TRACK_FILES:
+            dest = os.path.join(SITE, n)
+            if not get(PAGES + "/" + n, dest) or sha(dest) != listed[n].get("sha256"): return False
+    except Exception as e:
+        status["notes"].append("could not keep the published track files: %s" % e); return False
+    return True
+
+
+def lines_in(path):
+    with open(path, encoding="utf-8") as f: return sum(1 for _ in f)
+
+
+def make_track(source):
+    """Downloads the Great Britain map and reads its railway lines, stations and Underground tunnels into the site."""
+    t0 = time.time()
+    mp = os.path.join(WORK, "great-britain.map")
+    out = os.path.join(WORK, "track")
+    if not get(source["url"], mp): raise RuntimeError("the map was not found at " + source["url"])
+    with open(mp, "rb") as f:
+        if not f.read(20).startswith(b"mapsforge binary OSM"): raise RuntimeError("the downloaded file is not a Mapsforge map")
+    log("map downloaded:", os.path.getsize(mp), "bytes")
+    r = subprocess.run([sys.executable, os.path.join(here, "lib", "railnational.py"), mp, out, str(os.cpu_count() or 2)], timeout=150 * 60)
+    os.remove(mp)
+    if r.returncode != 0: raise RuntimeError("reading the map failed (exit %d)" % r.returncode)
+    made = {n: out + n[len("national"):] for n in TRACK_FILES}      # national.rail.ways -> <out>.rail.ways
+    counts = {n: lines_in(p) for n, p in made.items()}
+    low = [n for n, m in TRACK_MIN.items() if counts[n] < m * TRACK_MIN_SCALE]
+    if low: raise RuntimeError("the track files look incomplete (lines: %s)" % counts)
+    for n, p in made.items(): shutil.copy(p, os.path.join(SITE, n))
+    status["track"] = {"how": "built", "built": status["generated"], "source": {k: source[k] for k in ("url", "lastModified", "bytes")},
+                       "counts": counts, "seconds": int(time.time() - t0)}
+
+
+def build_track(buses_rebuilt):
+    """The track, station and Underground files of the site: the published ones, rebuilt from the map when it has changed (see TRACK_KEEP).
+    When the rebuild fails the published files stay (or, on a first run, the copies in static/), and the run reports the error."""
+    prev = read_published("rail.json")
+    made = (prev or {}).get("track") or {}
+    kept = track_fetch(prev)
+    if not kept: status["notes"].append("using the track files in static/")
+    status["track"] = dict(made, how="kept") if made else {"how": "static"}
+    try:
+        source = map_head()
+    except Exception as e:
+        status["notes"].append("map not checked: %s" % e); return
+    old = made.get("source") or {}
+    changed = source["lastModified"] != old.get("lastModified") or source["bytes"] != old.get("bytes")
+    age_ok = not made or datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.strptime(
+        made["built"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc) >= TRACK_KEEP
+    if not (TRACK_FORCE or (changed and age_ok)): return
+    if buses_rebuilt and not TRACK_FORCE:
+        status["track"]["waiting"] = "the map changed; it is read in the next run, after the bus data"; return
+    try:
+        make_track(source)
+    except Exception as e:
+        status["errors"].append("track data: %s" % e); traceback.print_exc()
+        status["track"]["failed"] = str(e)
+
+
 def finish():
     """rail.json and manifest.json for the folder as it stands."""
     rj = os.path.join(SITE, "rail.json")
@@ -210,6 +309,12 @@ def finish():
         old = j.get("timetable", {})
         j["timetable"] = {"generated": t.get("generated", old.get("generated", "")), "firstDay": t.get("firstDay", old.get("firstDay", "")),
                           "days": t.get("days", old.get("days", 0)), "licence": "Contains Rail Delivery Group data, Open Government Licence v3.0"}
+    for n in TRACK_FILES:
+        p = os.path.join(SITE, n)
+        j["files"] = [x for x in j["files"] if x["name"] != n]
+        if os.path.exists(p): j["files"].append({"name": n, "bytes": os.path.getsize(p), "sha256": sha(p)})
+    t = status.get("track") or {}
+    if t.get("built"): j["track"] = {k: t[k] for k in ("built", "source", "counts") if k in t}
     j["generated"] = status["generated"]
     json.dump(j, open(rj, "w", encoding="utf-8"), indent=1)
     json.dump(status, open(os.path.join(SITE, "status.json"), "w", encoding="utf-8"), indent=1)
@@ -223,6 +328,9 @@ def main():
     try: build_buses()
     except Exception as e:
         status["errors"].append("bus data: %s" % e); traceback.print_exc()
+    try: build_track("kept" not in status.get("buses", {"kept": 1}))
+    except Exception as e:
+        status["errors"].append("track data: %s" % e); traceback.print_exc()
     try: build_trains()
     except Exception as e:
         failed = True
