@@ -2,12 +2,15 @@ name: Update data
 
 on:
   schedule:
-    - cron: "20 3 * * *"
-    - cron: "20 15 * * *"
+    - cron: "47 */3 * * *"
   workflow_dispatch:
     inputs:
       buses:
         description: "Rebuild the bus data now (otherwise it is rebuilt when the published bus data is a week old)"
+        type: boolean
+        default: false
+      track:
+        description: "Rebuild the track, station and Underground files now (otherwise when the map has changed and they are four weeks old)"
         type: boolean
         default: false
 
@@ -23,7 +26,7 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 330
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
@@ -44,6 +47,7 @@ jobs:
           RDM_KEY: ${{ secrets.RDM_KEY }}
           BODS_KEY: ${{ secrets.BODS_KEY }}
           BUS_FORCE: ${{ inputs.buses }}
+          TRACK_FORCE: ${{ inputs.track }}
           PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
         run: python update.py
       - uses: actions/configure-pages@v6
