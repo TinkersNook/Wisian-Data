@@ -205,7 +205,7 @@ def build(snapshots, naptan_path, previous, out_path, keep_days=KEEP_DAYS, fill=
             for tpl, a, dep in stops:
                 k = st.of(tpl)
                 if k is None: unmatched[tpl] += 1; unmatched_toc[tpl][toc] += 1; continue
-                mapped.append((k, a, dep))
+                mapped.append((k, a, None if dep == a else dep))   # as the file stores it, so days share a train
             if len(mapped) < 2: continue
             groups.setdefault((toc, tuple(mapped)), set()).add(d); n[d] += 1
         (filled if only_new else replaced).extend(sorted(n.items()))
