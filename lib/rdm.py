@@ -79,7 +79,7 @@ def download(link, path, tries=3):
 
 def fetch_day(key, date, hours, folder):
     """Downloads the snapshots of [date] at each of [hours] into [folder]; returns (the files, oldest first, and the hours that could not be fetched).
-    Stops early when the first hours are all refused, which means the day is older than the API keeps."""
+    Every hour is tried: a gap at the start of a day does not mean the later hours are missing."""
     paths, missing = [], []
     for h in hours:
         path = os.path.join(folder, "snap-%s-%02d.xml.gz" % (date, h))
@@ -88,5 +88,4 @@ def fetch_day(key, date, hours, folder):
             paths.append(path)
         except NotAvailable as e:
             missing.append({"hour": h, "why": str(e)[:150]})
-            if not paths and len(missing) >= 3: break
     return paths, missing
