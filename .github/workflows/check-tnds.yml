@@ -9,14 +9,14 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Sign in and list the files
+      - name: Read three regions
         env:
           TNDS_USER: ${{ secrets.TNDS_USER }}
           TNDS_PASSWORD: ${{ secrets.TNDS_PASSWORD }}
-        run: python lib/tndscheck.py
+        run: python lib/tndstry.py
