@@ -1,0 +1,22 @@
+name: Check TNDS access
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Sign in and list the files
+        env:
+          TNDS_USER: ${{ secrets.TNDS_USER }}
+          TNDS_PASSWORD: ${{ secrets.TNDS_PASSWORD }}
+        run: python lib/tndscheck.py
