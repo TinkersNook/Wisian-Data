@@ -22,7 +22,7 @@ import csv, datetime, hashlib, io, json, math, pickle, multiprocessing, os, re, 
 from xml.etree import ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import busdays
+import busdays, osgb
 
 NS = '{http://www.transxchange.org.uk/}'
 KEEP = {}          # stop code -> (lat, lon) of the stops inside the area (filled in each worker)
@@ -31,6 +31,7 @@ TODAY = ''
 SPAN = None        # the dates departure times are worked out for (set in each worker and in main)
 DAYS_AHEAD = 182
 NORMAL_DAYS = 56   # how far ahead the journeys-a-day counts look
+SAME_MIN = 2       # rows whose times differ by no more than this many minutes are one row
 SIMPLIFY_M = 4.0   # route lines are thinned so that no point moves further than this
 
 
@@ -255,6 +256,26 @@ def add_patterns(into, more):
                 have[1][t] = have[1].get(t, 0) | m
 
 
+def join_variants(patterns):
+    """Joins rows of one route that call at the same stops with minutes within SAME_MIN of each other; the minutes of the row with
+    the most departures stand for them all."""
+    groups = collections.defaultdict(list)
+    for (route, codes, mins), value in patterns.items():
+        groups[(route, codes)].append((mins, value))
+    out = {}
+    for (route, codes), variants in groups.items():
+        kept = []                      # (minutes from the first stop listed, key)
+        for mins, value in sorted(variants, key=lambda v: (-len(v[1][1]), v[0])):
+            rel = [m - mins[0] for m in mins]
+            # Departure times count from the pattern's origin, so only rows that reach the first stop equally late are joined.
+            key = next((k for r, k in kept if abs(mins[0] - k[2][0]) <= SAME_MIN and max(abs(a - b) for a, b in zip(rel, r)) <= SAME_MIN), None)
+            if key is None:
+                key = (route, codes, mins)
+                kept.append((rel, key))
+            add_patterns(out, {key: value})
+    return out
+
+
 def day_counts(times):
     """Journeys leaving 07:00-19:00 on a usual weekday, Saturday and Sunday of the coming weeks, holidays left out."""
     out = []
@@ -437,9 +458,12 @@ def main():
     keep, meta = {}, {}
     with open_stops(stops_csv) as f:
         for row in csv.DictReader(f):
-            if row.get('Status', 'active') != 'active' or not row['Latitude']:
+            if row.get('Status', 'active') != 'active':
                 continue
-            la, lo = float(row['Latitude']), float(row['Longitude'])
+            at = osgb.position(row)
+            if not at:
+                continue
+            la, lo = at
             if any(in_box(b, la, lo) for b in boxes.values()):
                 keep[row['ATCOCode']] = (la, lo)
                 name, place = row['CommonName'].strip(), (row.get('LocalityName') or '').strip()
@@ -509,6 +533,7 @@ def main():
         for pts, r in lr.items():
             line_routes[pts] |= r
         add_patterns(all_patterns, pt)
+    all_patterns = join_variants(all_patterns)
     # Lines: the same stretch of road used by several lines is stored once, with all their route numbers.
     merged = {}
     for pts, r in line_routes.items():
