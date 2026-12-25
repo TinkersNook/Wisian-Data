@@ -3,8 +3,9 @@
 Train times come from the Darwin snapshots of each finished day (RDM_KEY secret). Bus stops, routes and lines are built about weekly from the
 Bus Open Data Service timetables of all Great Britain (BODS_KEY secret). The track, station and Underground files are rebuilt from the
 Mapsforge Great Britain map when that map has changed and the published files are at least four weeks old; static/ holds the first copies.
-The site is always completed from what is already published, so a failed step never removes data from the address;
-the job then exits with an error so that GitHub sends a failure email.
+The site is always completed from what is already published, and new data that is partial or much smaller than the published data is not used.
+When a published file cannot be carried over, work/hold is written and nothing is published. Faults are listed in status.json; the job exits
+with an error, so that GitHub sends an email, only when a key is missing or rejected.
 """
 import os, sys, json, time, glob, shutil, hashlib, datetime, subprocess, urllib.parse, urllib.request, urllib.error, traceback
 
@@ -113,21 +114,23 @@ def build_trains():
     status["completeDays"] = sorted(complete)     # kept in the report even when a later step fails
     # A snapshot holds only part of a day's trains, so a day is built from all 24 hourly snapshots of that day. Only finished days (yesterday
     # and the days before it, as far back as the API keeps) are used; a day counts as complete when at least MIN_HOURS hours were fetched.
-    groups, fetched, tried, newly, fatal = [], [], [], set(), None
+    groups, fetched, tried, newly, partial, fatal = [], [], [], set(), set(), None
     for back in range(1, SNAP_DAYS + 1):
         day = (today - datetime.timedelta(days=back)).isoformat()
         if day in complete: continue
         paths, missing = rdm.fetch_day(KEY, day, range(24), WORK)
         tried.append({"date": day, "hours": len(paths), "missing": missing[:6]})
+        if any(m["why"].startswith(("HTTP 401", "HTTP 403")) for m in missing): status["actionNeeded"] = "the rail data key was rejected: check the RDM subscription and RDM_KEY"
         log("snapshots of", day, ":", len(paths), "of 24 hours")
         fetched.extend(paths)
-        if paths and (len(paths) >= MIN_HOURS or day not in held): groups.append(paths)
-        if len(paths) >= MIN_HOURS: newly.add(day)
-        elif back == 1: fatal = "only %d of 24 hourly snapshots of %s could be fetched" % (len(paths), day)
+        if paths: groups.append(paths)
+        if len(paths) >= MIN_HOURS: newly.add(day); continue
+        partial.add(day)
+        if back == 1: fatal = "only %d of 24 hourly snapshots of %s could be fetched" % (len(paths), day)
     status["snapshots"] = tried
     out = os.path.join(WORK, TT)
     seeds = sorted(glob.glob(os.path.join(here, "seed", "*_v8.xml.gz")))
-    rep = trains.build(groups, nap, prev if have_prev else None, out, fill=seeds, complete=complete | newly)
+    rep = trains.build(groups, nap, prev if have_prev else None, out, fill=seeds, complete=complete | newly, partial=partial)
     status["completeDays"] = sorted(((complete - {d for d, _ in rep["added"]}) | newly | {d for d, _ in rep["filled"]}) & set(rep["trainsPerDay"]))
     rep["seedFiles"] = len(seeds)
     if rep["stations"] < 1500 or max(rep["trainsPerDay"].values()) < 8000:
@@ -161,7 +164,7 @@ def bus_fetch(prev, any_age):
     return True
 
 
-def make_buses(nap):
+def make_buses(nap, prev):
     """Downloads the BODS timetables of all Great Britain and builds the bus files for each area in BUS_AREAS into the site."""
     if not BODS_KEY: raise RuntimeError("BODS_KEY is not set")
     zp = os.path.join(WORK, "buses.zip")
@@ -179,8 +182,9 @@ def make_buses(nap):
     j = json.load(open(os.path.join(SITE, "manifest.json"), encoding="utf-8"))
     counts = {e["map"]: e["stops"] for e in j["files"]}
     status["buses"].update({"seconds": int(time.time() - t0), "stops": counts, "bytes": {e["name"]: e["bytes"] for e in j["files"]}})
-    low = [n for n, m in BUS_MIN_STOPS.items() if counts.get(n, 0) < m * BUS_MIN_SCALE]
-    if low: raise RuntimeError("the bus data looks incomplete (stops: %s)" % counts)
+    old = {e["map"]: e.get("stops", 0) for e in (prev or {}).get("files", [])}
+    low = [n for n, m in BUS_MIN_STOPS.items() if counts.get(n, 0) < max(m * BUS_MIN_SCALE, 0.8 * old.get(n, 0))]
+    if low: raise RuntimeError("the bus data looks incomplete (stops: %s, published: %s)" % (counts, old))
     os.remove(zp)
 
 
@@ -196,7 +200,7 @@ def build_buses():
     if not BUS_FORCE and bus_fetch(prev, False):
         status["buses"] = {"kept": prev["generated"]}; return
     try:
-        make_buses(naptan())
+        make_buses(naptan(), prev)
     except Exception as e:
         status["errors"].append("bus data: %s" % e); traceback.print_exc()
         for n in BUS_FILES + ["manifest.json"]:
@@ -297,6 +301,32 @@ def build_track(buses_rebuilt):
         status["track"]["failed"] = str(e)
 
 
+def hold_reason():
+    """Why the site must not replace the published one, or None."""
+    if not PAGES: return None
+    for name in ("rail.json", "manifest.json"):
+        try:
+            p = os.path.join(WORK, "published-" + name)
+            if not get(PAGES + "/" + name, p): continue
+            listed = [e["name"] for e in json.load(open(p, encoding="utf-8")).get("files", [])]
+        except Exception as e:
+            return "the published %s could not be read (%s)" % (name, e)
+        lost = [n for n in listed if not os.path.exists(os.path.join(SITE, n))]
+        if lost: return "published files could not be carried over: %s" % ", ".join(lost)
+    if "used the bus files in static/" in status["notes"] and os.path.exists(os.path.join(WORK, "published-manifest.json")):
+        return "the published bus files could not be carried over"
+    return None
+
+
+def action_needed():
+    """What only the owner can put right (a missing or rejected key), or None."""
+    if status.get("actionNeeded"): return status["actionNeeded"]
+    for e in status["errors"]:
+        if "_KEY is not set" in e: return e
+        if e.startswith("bus data") and ("HTTP Error 401" in e or "HTTP Error 403" in e): return "the bus data key was rejected: check BODS_KEY"
+    return None
+
+
 def finish():
     """rail.json and manifest.json for the folder as it stands."""
     rj = os.path.join(SITE, "rail.json")
@@ -322,9 +352,10 @@ def finish():
 
 def main():
     shutil.rmtree(SITE, ignore_errors=True); os.makedirs(SITE); os.makedirs(WORK, exist_ok=True)
+    for n in ("hold", "published-rail.json", "published-manifest.json"):
+        if os.path.exists(os.path.join(WORK, n)): os.remove(os.path.join(WORK, n))
     for f in os.listdir(os.path.join(here, "static")):
         if not (f.endswith(BUS_SUFFIXES) or f == "manifest.json"): shutil.copy(os.path.join(here, "static", f), SITE)
-    failed = False
     try: build_buses()
     except Exception as e:
         status["errors"].append("bus data: %s" % e); traceback.print_exc()
@@ -333,16 +364,25 @@ def main():
         status["errors"].append("track data: %s" % e); traceback.print_exc()
     try: build_trains()
     except Exception as e:
-        failed = True
         status["errors"].append(str(e)); traceback.print_exc()
         prev = os.path.join(WORK, "previous.tt")
         if os.path.exists(prev) and not os.path.exists(os.path.join(SITE, TT)):
             shutil.copy(prev, os.path.join(SITE, TT)); status["notes"].append("kept the previously published timetable")
     finish()
+    why = hold_reason()
+    if why:
+        with open(os.path.join(WORK, "hold"), "w") as f: f.write(why + "\n")
+        log("NOT PUBLISHING:", why)
+    need = action_needed()
+    if need: log("ACTION NEEDED:", need)
     log(json.dumps({k: v for k, v in status.items() if k not in ("trains", "naptanColumns")}, indent=1))
     if "trains" in status: log("trains:", json.dumps({k: v for k, v in status["trains"].items() if k != "unmatched"}))
-    return 1 if failed or status["errors"] else 0
+    return 1 if need else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:
+        traceback.print_exc()           # an unfinished site has no status.json, so it is not published
+        sys.exit(0)

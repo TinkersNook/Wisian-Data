@@ -184,31 +184,47 @@ def read_timetable(path, stations):
     return groups
 
 
-def build(snapshots, naptan_path, previous, out_path, keep_days=KEEP_DAYS, fill=(), complete=()):
+def _same_weekday(held, new):
+    """Whether the ISO date [held] is on the weekday of [new] and no more than three weeks from it."""
+    gap = (datetime.date.fromisoformat(new) - datetime.date.fromisoformat(held)).days
+    return gap % 7 == 0 and abs(gap) <= 21
+
+
+def build(snapshots, naptan_path, previous, out_path, keep_days=KEEP_DAYS, fill=(), complete=(), partial=()):
     """Writes [out_path] from [snapshots] (one list of snapshot files per set of snapshots that together make up a day) and the [previous]
     timetable file (or None); returns a report dict. A set of snapshots replaces the previous trains of its own date only. Files in [fill] (Darwin timetable files, which hold whole days)
-    supply every date they cover except those in [complete]."""
+    supply every date they cover except those in [complete].
+
+    A new day is held back, and the file keeps what it has, when a day of the same weekday is held from the last three weeks and the new
+    one is listed in [partial] or has fewer than 70% of its trains. The file holds the newest full day of each weekday."""
     st = Stations(naptan_path)
     groups = read_timetable(previous, st) if previous and os.path.exists(previous) else {}
     unmatched = collections.Counter(); unmatched_toc = collections.defaultdict(collections.Counter)
-    replaced, filled = [], []
+    replaced, filled, held_back = [], [], []
+    before = collections.Counter(d for v in groups.values() for d in v)
+    def falls_short(d, n):
+        ref = max((c for x, c in before.items() if _same_weekday(x, d)), default=0)
+        return ref and (d in partial or n < 0.7 * ref)
     def add(paths, only_new):
         trains = read_snapshots(paths if isinstance(paths, (list, tuple)) else [paths])
         days = full_dates(trains)
         if only_new: days -= set(complete)
         if not days: return
-        for g in groups.values(): g.difference_update(days)
-        n = collections.Counter()
+        new = collections.defaultdict(set)
         for d, toc, stops in trains:
             if d not in days: continue
             mapped = []
             for tpl, a, dep in stops:
                 k = st.of(tpl)
                 if k is None: unmatched[tpl] += 1; unmatched_toc[tpl][toc] += 1; continue
-                mapped.append((k, a, None if dep == a else dep))   # as the file stores it, so days share a train
-            if len(mapped) < 2: continue
-            groups.setdefault((toc, tuple(mapped)), set()).add(d); n[d] += 1
-        (filled if only_new else replaced).extend(sorted(n.items()))
+                mapped.append((k, a, dep))
+            if len(mapped) >= 2: new[d].add((toc, tuple(mapped)))
+        for d in sorted(new):
+            if falls_short(d, len(new[d])):
+                held_back.append((d, len(new[d]))); continue
+            for g in groups.values(): g.difference_update({d})
+            for key in new[d]: groups.setdefault(key, set()).add(d)
+            (filled if only_new else replaced).append((d, len(new[d])))
     for paths in snapshots: add(paths, False)
     for path in fill: add(path, True)
     groups = {k: v for k, v in groups.items() if v}
@@ -217,7 +233,8 @@ def build(snapshots, naptan_path, previous, out_path, keep_days=KEEP_DAYS, fill=
     top = max(per.values())
     full = sorted(d for d, n in per.items() if n * 4 >= top)
     newest = datetime.date.fromisoformat(full[-1])
-    keep = {d for d in full if (newest - datetime.date.fromisoformat(d)).days < keep_days}
+    latest = {datetime.date.fromisoformat(d).weekday(): d for d in full}      # [full] is in date order
+    keep = {d for d in latest.values() if (newest - datetime.date.fromisoformat(d)).days < 3 * keep_days}
     groups = {k: v & keep for k, v in groups.items() if v & keep}
     d0 = datetime.date.fromisoformat(min(keep))
     days = (newest - d0).days + 1
@@ -257,7 +274,7 @@ def build(snapshots, naptan_path, previous, out_path, keep_days=KEEP_DAYS, fill=
         f.writelines(lines)
         for a, b, m, kind in links: f.write("L\t%d\t%d\t%d\t%s\n" % (a, b, m, kind))
     return {"generated": gen, "firstDay": d0.isoformat(), "days": days, "newest": newest.isoformat(), "stations": len(order), "trains": len(groups),
-            "trainsPerDay": {d: per[d] for d in sorted(keep)}, "added": replaced, "filled": filled,
+            "trainsPerDay": {d: per[d] for d in sorted(keep)}, "added": replaced, "filled": filled, "heldBack": held_back,
             "unmatched": [{"tiploc": t, "stops": n, "operators": dict(unmatched_toc[t])} for t, n in unmatched.most_common(40)],
             "unmatchedTotal": sum(unmatched.values())}
 

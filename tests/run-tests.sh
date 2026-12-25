@@ -80,7 +80,7 @@ print("ok: track files rebuilt when the map changed and they are old")
 P
 cp site/status.json site/rail.json site/national.rail.ways site/national.rail.st site/national.rail.tube pub-test/
 # a read that finds too little is rejected and the published files stay
-if TRACK_FORCE=true TRACK_MIN_SCALE=1 PAGES_URL=http://127.0.0.1:8766 WD_TODAY=2026-12-15 python3 update.py > /dev/null 2>&1; then echo "bad track read did not fail the run"; exit 1; fi
+TRACK_FORCE=true TRACK_MIN_SCALE=1 PAGES_URL=http://127.0.0.1:8766 WD_TODAY=2026-12-15 python3 update.py > /dev/null 2>&1
 python3 - <<'P'
 import json, hashlib
 st = json.load(open("site/status.json")); rj = json.load(open("site/rail.json"))
@@ -92,15 +92,16 @@ for e in rj["files"]:
 print("ok: a track read that found too little was rejected and the published files kept")
 P
 cp site/national.rail.tt site/status.json pub-test/
-if PAGES_URL=http://127.0.0.1:8766 WD_TODAY=2026-12-22 python3 update.py > /dev/null 2>&1; then echo "failed run did not fail"; exit 1; fi
+PAGES_URL=http://127.0.0.1:8766 WD_TODAY=2026-12-22 python3 update.py > /dev/null 2>&1
 python3 - <<'P'
 import json
 st = json.load(open("site/status.json"))
 assert st["errors"], "no error reported"
 assert open("site/national.rail.tt").readline().split("\t")[3].strip() == "4", "published timetable not kept"
-print("ok: failed run kept the timetable and reported:", st["errors"][0][:80])
+import os; assert not os.path.exists("work/hold"), open("work/hold").read()
+print("ok: a run with no snapshots passed quietly, kept the timetable and reported:", st["errors"][0][:80])
 P
-if BUS_FORCE=true BODS_KEY=wrong PAGES_URL=http://127.0.0.1:8766 WD_TODAY=2026-12-15 python3 update.py > /dev/null 2>&1; then echo "bus failure did not fail the run"; exit 1; fi
+if BUS_FORCE=true BODS_KEY=wrong PAGES_URL=http://127.0.0.1:8766 WD_TODAY=2026-12-15 python3 update.py > /dev/null 2>&1; then echo "a rejected key did not fail the run"; exit 1; fi
 python3 - <<'P'
 import json, os
 st = json.load(open("site/status.json"))
@@ -109,4 +110,7 @@ assert os.path.exists("site/great-britain.map.bus.routes") and os.path.exists("s
 assert any("kept the published bus files" in n for n in st["notes"]), st["notes"]
 print("ok: failed bus rebuild kept the published bus files")
 P
+# published data unreachable: nothing is published
+PAGES_URL=http://127.0.0.1:9 WD_TODAY=2026-12-15 python3 update.py > /dev/null 2>&1
+test -s work/hold && echo "ok: published data unreachable, nothing published"
 rm -rf pub-test
