@@ -10,6 +10,7 @@ file is not at hand, or --area for each map, which names the output files and th
   "South East.map.bus"        stops with route numbers
   "South East.map.bus.lines"  the routes' lines
   "South East.map.bus.routes" how each route runs: its stops in order, the minutes between them and the journeys it makes between 07:00 and 19:00 on weekdays, Saturdays and Sundays
+  "South East.map.bus.times"  for each row of the routes file, in order: its departure times and the dates each runs (see write_times)
 With --publish DIR the files are also copied to DIR with a manifest.json (name, size, checksum, counts, date) for hosting.
 Each top-level folder or zip among the timetable sources is one operator: its result is kept in a cache folder (buscache,
 beside this script) and only re-read when its files change, the maps or the stop file change, or a service in it expires.
@@ -20,10 +21,16 @@ folder for install.ps1. Run it again, with every timetable, to refresh them.
 import csv, datetime, hashlib, io, json, math, pickle, multiprocessing, os, re, struct, sys, zipfile, collections
 from xml.etree import ElementTree as ET
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import busdays
+
 NS = '{http://www.transxchange.org.uk/}'
 KEEP = {}          # stop code -> (lat, lon) of the stops inside the area (filled in each worker)
 BOXES = []         # (south, west, north, east) of each map
 TODAY = ''
+SPAN = None        # the dates departure times are worked out for (set in each worker and in main)
+DAYS_AHEAD = 182
+NORMAL_DAYS = 56   # how far ahead the journeys-a-day counts look
 SIMPLIFY_M = 4.0   # route lines are thinned so that no point moves further than this
 
 
@@ -85,39 +92,24 @@ def minutes(text):
     return h * 60 + mi + s / 60
 
 
-WEEKDAY_DAYS = {'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'MondayToFriday', 'MondayToSaturday', 'MondayToSunday'}
-SATURDAY_DAYS = {'Saturday', 'MondayToSaturday', 'MondayToSunday', 'Weekend'}
-SUNDAY_DAYS = {'Sunday', 'MondayToSunday', 'Weekend'}
-
-
-def day_classes(profile):
-    """(weekdays, Saturday, Sunday) an OperatingProfile runs on; all three when it says nothing about days."""
-    if profile is None:
-        return True, True, True
-    days = profile.find(NS + 'RegularDayType/' + NS + 'DaysOfWeek')
-    if days is None or len(days) == 0:
-        return True, True, True
-    names = {d.tag.replace(NS, '') for d in days}
-    return bool(names & WEEKDAY_DAYS), bool(names & SATURDAY_DAYS), bool(names & SUNDAY_DAYS)
-
-
 def read(f):
-    """One timetable file -> (stop codes by route name, route lines by route name, patterns, date it is valid until) for the area.
+    """One timetable file -> (stop codes by route name, route lines by route name, patterns, date it is valid until, counts) for the area.
 
-    Only the journeys a line really runs are used; a service whose operating period ended before today is skipped.
+    Only the journeys a line really runs are used; a journey with no running day in the span is left out.
     A line name can list several routes (for example "3 3A"). A pattern is one way a route runs: its number, where
-    it is going, the stops in the area with the minutes from the first stop, and how many weekday journeys (07:00 to 19:00) follow it.
+    it is going, the stops in the area with the minutes from the first stop, and for each departure time (minutes after
+    midnight) the mask of the dates it leaves. The counts say why journeys were left out.
     """
-    sections, patterns, names, expired = {}, {}, {}, set()
+    sections, patterns, names, links, timing, organisations = {}, {}, {}, {}, {}, {}
     ends = []                                # end dates of the services still running
     pattern_route = {}                       # journey pattern id -> route id
     pattern_dest = {}                        # journey pattern id -> where it is going
     route_sections = {}                      # route id -> route section ids
-    links = {}                               # route section id -> [list of (lat, lon) points]
-    timing = {}                              # journey pattern section id -> [(from stop, to stop, minutes)]
-    used = collections.defaultdict(set)      # line id -> journey pattern ids its journeys follow
-    trips = {}                               # (line id, journey pattern id) -> [weekday, Saturday, Sunday] journeys between 07:00 and 19:00
     service_profile = {}                     # line id -> its service's OperatingProfile
+    service_dates = {}                       # line id -> mask of its service's operating period
+    journeys, coded = [], {}
+    masks = {}                               # (profile as text, scotland) -> mask
+    count = collections.Counter()
     for _, el in ET.iterparse(f):
         tag = el.tag.replace(NS, '')
         if tag == 'JourneyPatternSection':
@@ -127,8 +119,13 @@ def read(f):
                 a = link.findtext(NS + 'From/' + NS + 'StopPointRef')
                 b = link.findtext(NS + 'To/' + NS + 'StopPointRef')
                 if a and b:
-                    seq.append((a, b, minutes(link.findtext(NS + 'RunTime')) + minutes(link.findtext(NS + 'To/' + NS + 'WaitTime'))))
+                    seq.append((a, b, minutes(link.findtext(NS + 'RunTime')), minutes(link.findtext(NS + 'To/' + NS + 'WaitTime')), link.get('id')))
             timing[el.get('id')] = seq
+            el.clear()
+        elif tag == 'ServicedOrganisation':
+            org = busdays.organisation(el, SPAN)
+            if org:
+                organisations[org[0]] = org[1:]
             el.clear()
         elif tag == 'JourneyPattern':
             patterns[el.get('id')] = [x.text for x in el.findall(NS + 'JourneyPatternSectionRefs')]
@@ -150,37 +147,85 @@ def read(f):
             route_sections[el.get('id')] = [x.text for x in el.findall(NS + 'RouteSectionRef')]
             el.clear()
         elif tag == 'Service':
-            end = el.findtext(NS + 'OperatingPeriod/' + NS + 'EndDate')
+            start = (el.findtext(NS + 'OperatingPeriod/' + NS + 'StartDate') or '').strip()
+            end = (el.findtext(NS + 'OperatingPeriod/' + NS + 'EndDate') or '').strip()
             if end and end >= TODAY:
                 ends.append(end)
-            ids = []
+            dates = SPAN.range(datetime.date.fromisoformat(start) if start else SPAN.first,
+                               datetime.date.fromisoformat(end) if end else SPAN.dates[-1])
             profile = el.find(NS + 'OperatingProfile')
             for line in el.iter(NS + 'Line'):
                 if line.findtext(NS + 'LineName'):
                     names[line.get('id')] = line.findtext(NS + 'LineName').strip()
-                    ids.append(line.get('id'))
                     service_profile[line.get('id')] = profile
-            if end and end < TODAY:
-                expired.update(ids)
+                    service_dates[line.get('id')] = dates
             el.clear()
         elif tag == 'VehicleJourney':
-            line, pattern = el.findtext(NS + 'LineRef'), el.findtext(NS + 'JourneyPatternRef')
-            if line and pattern:
-                used[line].add(pattern)
-                depart = (el.findtext(NS + 'DepartureTime') or '')[:5]
-                own = el.find(NS + 'OperatingProfile')
-                if '07:00' <= depart < '19:00':
-                    t = trips.setdefault((line, pattern), [0, 0, 0])
-                    for k, runs in enumerate(day_classes(own if own is not None else service_profile.get(line))):
-                        if runs:
-                            t[k] += 1
+            own = {}
+            for link in el.findall(NS + 'VehicleJourneyTimingLink'):
+                ref = link.findtext(NS + 'JourneyPatternTimingLinkRef')
+                run, wait = link.findtext(NS + 'RunTime'), link.findtext(NS + 'To/' + NS + 'WaitTime')
+                if ref and (run or wait):
+                    own[ref] = (minutes(run) if run else None, minutes(wait) if wait else None)
+            j = (el.findtext(NS + 'LineRef'), el.findtext(NS + 'JourneyPatternRef'), (el.findtext(NS + 'DepartureTime') or '')[:5],
+                 (el.findtext(NS + 'DepartureDayShift') or '').strip(), el.find(NS + 'OperatingProfile'), own,
+                 el.findtext(NS + 'VehicleJourneyRef'))
+            journeys.append(j)
+            code = el.findtext(NS + 'VehicleJourneyCode')
+            if code:
+                coded[code] = j
             el.clear()
+
+    pats = {}
+    used = collections.defaultdict(set)      # line id -> journey pattern ids with a journey that runs
+    chains = {}
+    for line, jp, depart, shift, profile, own, ref in journeys:
+        if jp is None and ref in coded:      # a journey that borrows another's pattern
+            jp, own = coded[ref][1], own or coded[ref][5]
+        if line not in names or jp not in patterns:
+            count['no line or pattern'] += 1
+            continue
+        if not re.fullmatch(r'\d\d:\d\d', depart):
+            count['no departure time'] += 1
+            continue
+        chain_key = (jp, tuple(sorted(own.items())))
+        chain = chains.get(chain_key)
+        if chain is None:
+            chain, at = [], 0.0
+            for sec in patterns[jp]:
+                for a, b, run, wait, link_id in timing.get(sec, []):
+                    if link_id in own:
+                        run = run if own[link_id][0] is None else own[link_id][0]
+                        wait = wait if own[link_id][1] is None else own[link_id][1]
+                    if not chain:
+                        chain.append((a, 0))
+                    at += run + wait
+                    chain.append((b, int(round(at))))
+            chain = chains[chain_key] = [(s, t) for s, t in chain if s in KEEP]
+        if len(chain) < 2:
+            count['outside the area'] += 1
+            continue
+        profile = profile if profile is not None else service_profile.get(line)
+        scotland = chain[0][0].startswith('6')     # Scottish stop codes start with 6
+        text = (ET.tostring(profile) if profile is not None else b'', scotland)
+        if text not in masks:
+            masks[text] = busdays.runs(profile, SPAN, organisations, scotland)
+        mask = masks[text] & service_dates[line]
+        if not mask:
+            count['no running day ahead'] += 1
+            continue
+        when = int(depart[:2]) * 60 + int(depart[3:]) + (1440 if shift.lstrip('+') == '1' else 0)
+        used[line].add(jp)
+        key = ('/'.join(names[line].split()), tuple(s for s, _ in chain), tuple(t for _, t in chain))
+        if not key[0]:
+            continue
+        p = pats.setdefault(key, [pattern_dest.get(jp, ''), {}])
+        p[1][when] = p[1].get(when, 0) | mask
+        count['journeys'] += 1
+
     stop_routes = collections.defaultdict(set)
     line_routes = collections.defaultdict(set)     # a route's lines, keyed by the tuple of points
-    pats = {}
     for line, jps in used.items():
-        if line in expired or line not in names:
-            continue
         routes = set(names[line].split())
         if not routes:
             continue
@@ -190,26 +235,59 @@ def read(f):
                 stops |= sections.get(ref, set())
             for rs in route_sections.get(pattern_route.get(jp), []):
                 geo.extend(links.get(rs, []))
-            # The stops of this pattern in order, with the minutes from the first.
-            chain, at = [], 0.0
-            for ref in patterns.get(jp, []):
-                for a, b, run in timing.get(ref, []):
-                    if not chain:
-                        chain.append((a, 0))
-                    at += run
-                    chain.append((b, int(round(at))))
-            seq = [(s, t) for s, t in chain if s in KEEP]
-            n = trips.get((line, jp), [0, 0, 0])
-            if len(seq) >= 2 and sum(n) > 0:
-                key = ('/'.join(names[line].split()), pattern_dest.get(jp, ''), tuple(s for s, _ in seq), tuple(t for _, t in seq))
-                have = pats.get(key, (0, 0, 0))
-                pats[key] = tuple(a + b for a, b in zip(have, n))
         for s in stops:
             if s in KEEP:
                 stop_routes[s] |= routes
         for pts in geo:
             line_routes[tuple(pts)] |= routes
-    return stop_routes, line_routes, pats, min(ends) if ends else ''
+    return stop_routes, line_routes, pats, min(ends) if ends else '', count
+
+
+def add_patterns(into, more):
+    """Joins pattern tables; the same departure from two files is one journey running on the dates of both."""
+    for key, (dest, times) in more.items():
+        have = into.get(key)
+        if have is None:
+            into[key] = [dest, dict(times)]
+        else:
+            have[0] = have[0] or dest
+            for t, m in times.items():
+                have[1][t] = have[1].get(t, 0) | m
+
+
+def day_counts(times):
+    """Journeys leaving 07:00-19:00 on a usual weekday, Saturday and Sunday of the coming weeks, holidays left out."""
+    out = []
+    for wanted in ((0, 1, 2, 3, 4), (5,), (6,)):
+        usual = []
+        for i, d in enumerate(SPAN.dates[:NORMAL_DAYS]):
+            if d.weekday() not in wanted or (d.month, d.day) >= (12, 24) or (d.month, d.day) <= (1, 2):
+                continue
+            n = sum(1 for t, m in times.items() if 420 <= t < 1140 and m >> i & 1)
+            if n:
+                usual.append(n)
+        usual.sort()
+        out.append(usual[len(usual) // 2] if usual else 0)
+    return out
+
+
+def write_times(path, rows):
+    """The departure times file. A header gives the first date, the number of days and the number of route rows. "D" lines hold
+    the date sets as hex bit masks (bit 0 = the first date), numbered from 0. Then one line for each row of the routes file:
+    "set:t,d,d;set:t,d" where t is the first departure from the pattern's start, in minutes after midnight, and each d the gap to
+    the next; a departure runs on the dates of its set."""
+    sets, lines = {}, []
+    for times in rows:
+        grouped = {}
+        for t, m in sorted(times.items()):
+            grouped.setdefault(sets.setdefault(m, len(sets)), []).append(t)
+        lines.append(';'.join('%d:%s' % (k, ','.join(str(b - a) for a, b in zip([0] + ts, ts))) for k, ts in sorted(grouped.items())))
+    with open(path, 'w', encoding='utf-8', newline='\n') as f:
+        f.write('#wisian-bustimes 1\t%s\t%d\t%d\n' % (SPAN.first.isoformat(), SPAN.days, len(rows)))
+        for m in sets:                       # in the order their numbers were given
+            f.write('D\t%x\n' % m)
+        for line in lines:
+            f.write(line + '\n')
 
 
 _zips = {}
@@ -238,7 +316,7 @@ def work(item):
         return (unit,) + read(io.BytesIO(data))
     except Exception as e:      # one bad file must not stop the run
         sys.stderr.write('skipped %s %s: %s\n' % (source, members, e))
-        return unit, {}, {}, {}, ''
+        return unit, {}, {}, {}, '', collections.Counter({'unreadable files': 1})
 
 
 def items(source):
@@ -266,8 +344,9 @@ def items(source):
 
 
 def start(boxes, keep, today):
-    global BOXES, KEEP, TODAY
+    global BOXES, KEEP, TODAY, SPAN
     BOXES, KEEP, TODAY = boxes, keep, today
+    SPAN = busdays.Span(datetime.date.fromisoformat(today) - busdays.DAY, DAYS_AHEAD)
 
 
 def encode(pts):
@@ -371,14 +450,16 @@ def main():
                 meta[row['ATCOCode']] = name
     print(len(keep), 'active stops in the area')
     today = datetime.date.today().isoformat()
+    start(list(boxes.values()), keep, today)
     st = os.stat(stops_csv)
-    context = repr((sorted(boxes.values()), st.st_size, int(st.st_mtime), SIMPLIFY_M, len(keep), 'patterns-2'))
+    context = repr((sorted(boxes.values()), st.st_size, int(st.st_mtime), SIMPLIFY_M, len(keep), 'times-1', today))
     cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'buscache')
     os.makedirs(cache_dir, exist_ok=True)
     unit_paths = list(units(sources))
     stop_routes = collections.defaultdict(set)
     line_routes = collections.defaultdict(set)
     parts = {}            # unit number -> [stop routes, line routes, patterns, valid until]
+    counts = collections.defaultdict(collections.Counter)
     cached_files = {}
     work_items, reused = [], 0
     for n, path in enumerate(unit_paths):
@@ -399,15 +480,17 @@ def main():
     print('%d operators (%d unchanged, from the cache), %d timetable files to read' % (len(unit_paths), reused, len(work_items)), flush=True)
     done_units = set(range(len(unit_paths))) - {w[0] for w in work_items}
     with multiprocessing.Pool(jobs, start, (list(boxes.values()), keep, today)) as pool:
-        for k, (n, sr, lr, pt, until) in enumerate(pool.imap_unordered(work, work_items, chunksize=4), 1):
+        for k, (n, sr, lr, pt, until, why) in enumerate(pool.imap_unordered(work, work_items, chunksize=4), 1):
             p = parts[n]
+            counts[n].update(why)
+            counts[n]['files'] += 1
+            if not pt:
+                counts[n]['files with no journeys'] += 1
             for s, r in sr.items():
                 p[0][s] |= r
             for pts, r in lr.items():
                 p[1][pts] |= r
-            for key, cnt in pt.items():
-                have = p[2].get(key, (0, 0, 0))
-                p[2][key] = tuple(x + y for x, y in zip(have, cnt))
+            add_patterns(p[2], pt)
             if until and (not p[3] or until < p[3]):
                 p[3] = until
             if k % 200 == 0:
@@ -417,15 +500,15 @@ def main():
         if cache and n not in done_units:
             with open(cached_files[n], 'wb') as f:
                 pickle.dump(({a: set(b) for a, b in sr.items()}, {a: set(b) for a, b in lr.items()}, dict(pt), until), f)
+    for n in sorted(counts):
+        print('%s: %s' % (os.path.basename(unit_paths[n]), ', '.join('%d %s' % (v, k) for k, v in sorted(counts[n].items()))))
     all_patterns = {}
     for n, (sr, lr, pt, until) in parts.items():
         for s, r in sr.items():
             stop_routes[s] |= r
         for pts, r in lr.items():
             line_routes[pts] |= r
-        for key, cnt in pt.items():
-            have = all_patterns.get(key, (0, 0, 0))
-            all_patterns[key] = tuple(a + b for a, b in zip(have, cnt))
+        add_patterns(all_patterns, pt)
     # Lines: the same stretch of road used by several lines is stored once, with all their route numbers.
     merged = {}
     for pts, r in line_routes.items():
@@ -451,22 +534,25 @@ def main():
         for k, row in enumerate(out):
             index[(row[0], row[1])] = k
         code_index = {c: index[(keep[c][0], keep[c][1])] for c in stop_routes if in_box(b, *keep[c]) and (keep[c][0], keep[c][1]) in index}
-        written = 0
+        rows = []
         with open(m + '.bus.routes', 'w', encoding='utf-8', newline='\n') as f:
             f.write('#wisian-busroutes 1\n')
-            for (route, dest, codes, mins), n in sorted(all_patterns.items(), key=lambda kv: (natural(kv[0][0]), kv[0][1], kv[0][2])):
+            for (route, codes, mins), (dest, times) in sorted(all_patterns.items(), key=lambda kv: (natural(kv[0][0]), kv[1][0], kv[0][1], kv[0][2])):
                 pairs = [(code_index[c], t) for c, t in zip(codes, mins) if c in code_index]
                 if len(pairs) < 2:
                     continue
+                n = day_counts(times)
                 f.write('%s\t%s\t%d,%d,%d\t%s\n' % (route, dest.replace('\t', ' '), n[0], n[1], n[2], ' '.join('%d:%d' % p for p in pairs)))
-                written += 1
+                rows.append(times)
+        written = len(rows)
+        write_times(m + '.bus.times', rows)
         print('%s: %d stops, %d line pieces, %d routes' % (os.path.basename(m), len(out), count, written))
         manifest.append((m, len(out), count, b))
     if publish:
         os.makedirs(publish, exist_ok=True)
         entries = []
         for m, stops, pieces, b in manifest:
-            for suffix in ('.bus', '.bus.lines', '.bus.routes'):
+            for suffix in ('.bus', '.bus.lines', '.bus.routes', '.bus.times'):
                 name = os.path.basename(m) + suffix
                 dest = os.path.join(publish, name)
                 with open(m + suffix, 'rb') as src, open(dest, 'wb') as dst:
@@ -475,7 +561,7 @@ def main():
                                 'stops': stops, 'linePieces': pieces, 'area': {'south': b[0], 'west': b[1], 'north': b[2], 'east': b[3]}})
         with open(os.path.join(publish, 'manifest.json'), 'w', encoding='utf-8', newline='\n') as f:
             json.dump({'generated': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-                       'source': 'Bus Open Data Service (Open Government Licence v3.0) and NaPTAN',
+                       'source': 'Bus Open Data Service and Traveline National Dataset (Open Government Licence v3.0), and NaPTAN',
                        'files': entries}, f, indent=2)
         print('published %d files to %s' % (len(entries), publish))
     return 0

@@ -1,7 +1,8 @@
 """Daily data job: builds the folder that is published as the data address of the app.
 
-Train times come from the Darwin snapshots of each finished day (RDM_KEY secret). Bus stops, routes and lines are built about weekly from the
-Bus Open Data Service timetables of all Great Britain (BODS_KEY secret). The track, station and Underground files are rebuilt from the
+Train times come from the Darwin snapshots of each finished day (RDM_KEY secret). Bus stops, routes, lines and departure times are built about
+weekly from the Bus Open Data Service timetables (England, BODS_KEY secret) and the Traveline National Dataset (Scotland and Wales,
+TNDS_USER and TNDS_PASSWORD secrets). The track, station and Underground files are rebuilt from the
 Mapsforge Great Britain map when that map has changed and the published files are at least four weeks old; static/ holds the first copies.
 The site is always completed from what is already published, and new data that is partial or much smaller than the published data is not used.
 When a published file cannot be carried over, work/hold is written and nothing is published. Faults are listed in status.json; the job exits
@@ -11,7 +12,7 @@ import os, sys, json, time, glob, shutil, hashlib, datetime, subprocess, urllib.
 
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, "lib"))
-import rdm, trains
+import rdm, trains, tnds
 import inspect
 if "complete" not in inspect.signature(trains.build).parameters:
     sys.exit("lib/trains.py is older than update.py: upload every file of the job together (update.py and all of lib/)")
@@ -25,6 +26,10 @@ SNAP_DAYS = int(os.environ.get("SNAP_DAYS", "3"))
 MIN_HOURS = int(os.environ.get("SNAP_MIN_HOURS", "20"))
 BODS = os.environ.get("BODS_URL", "https://data.bus-data.dft.gov.uk").rstrip("/")
 BODS_KEY = os.environ.get("BODS_KEY", "").strip()
+TNDS_USER = os.environ.get("TNDS_USER", "").strip()
+TNDS_PASSWORD = os.environ.get("TNDS_PASSWORD", "")
+TNDS_REGIONS = ["S", "W"]
+TNDS_KEEP = datetime.timedelta(days=42)    # how long published data with Scotland and Wales is preferred to a rebuild without them
 BUS_FORCE = os.environ.get("BUS_FORCE", "") == "true"
 BUS_KEEP = datetime.timedelta(days=6, hours=12)
 # The maps the bus files are made for and their areas (south, west, north, east); the app takes a file for each map it has, and the
@@ -34,6 +39,7 @@ BUS_MIN_STOPS = {"great-britain.map": 100000, "South East.map": 5000}   # fewer 
 BUS_MIN_SCALE = float(os.environ.get("BUS_MIN_SCALE", "1"))
 BUS_SUFFIXES = (".bus", ".bus.lines", ".bus.routes")
 BUS_FILES = [n + x for n in BUS_AREAS for x in BUS_SUFFIXES]
+TIMES_FILES = [n + ".bus.times" for n in BUS_AREAS]     # carried over when published; older published data has none
 # The track, station and Underground files are read from the Mapsforge Great Britain map (the one the app offers). They are rebuilt only when the
 # map has changed since the published files were made and those are TRACK_KEEP old, and not in a run that rebuilds the bus data (the next run does it).
 TRACK_URLS = [os.environ["TRACK_MAP_URL"]] if os.environ.get("TRACK_MAP_URL") else [
@@ -151,21 +157,45 @@ def bus_fetch(prev, any_age):
                 prev["generated"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc) >= BUS_KEEP:
             return False
         listed = {e["name"]: e for e in prev["files"]}
-        if any(n not in listed for n in BUS_FILES):
+        if any(n not in listed for n in (BUS_FILES if any_age else BUS_FILES + TIMES_FILES)):
             return False
-        for n in BUS_FILES:
+        names = BUS_FILES + [n for n in TIMES_FILES if n in listed]
+        for n in names:
             dest = os.path.join(SITE, n)
             if not get(PAGES + "/" + urllib.parse.quote(n), dest) or sha(dest) != listed[n].get("sha256"):
                 return False
     except Exception as e:
         status["notes"].append("could not keep the published bus files: %s" % e); return False
-    json.dump({"generated": prev["generated"], "source": prev.get("source", ""), "files": [listed[n] for n in BUS_FILES]},
+    json.dump({"generated": prev["generated"], "source": prev.get("source", ""), "files": [listed[n] for n in names]},
               open(os.path.join(SITE, "manifest.json"), "w", encoding="utf-8"), indent=2)
     return True
 
 
+def tnds_zips(prev):
+    """The Scotland and Wales timetable zips. When one cannot be had, the build stops (so the published files stay) while the published data
+    holds both and is recent enough; otherwise it goes on without it."""
+    got, failed = [], []
+    for region in TNDS_REGIONS:
+        path = os.path.join(WORK, "tnds-%s.zip" % region)
+        for attempt in (1, 2):
+            try:
+                if not (TNDS_USER and TNDS_PASSWORD): raise RuntimeError("TNDS_USER and TNDS_PASSWORD are not both set")
+                tnds.fetch(TNDS_USER, TNDS_PASSWORD, region, path)
+                got.append(path); break
+            except Exception as e:
+                if attempt == 2: failed.append("%s: %s" % (region, str(e).replace(TNDS_USER or "\0", "<user>")[:160]))
+                else: time.sleep(float(os.environ.get("TNDS_PAUSE", "30")))
+    if failed:
+        why = "Traveline timetables not downloaded (%s)" % "; ".join(failed)
+        if prev and "Traveline" in prev.get("source", "") and datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.strptime(
+                prev["generated"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc) < TNDS_KEEP:
+            raise RuntimeError(why)
+        status["notes"].append(why + "; bus data built without them")
+    return got
+
+
 def make_buses(nap, prev):
-    """Downloads the BODS timetables of all Great Britain and builds the bus files for each area in BUS_AREAS into the site."""
+    """Downloads the timetables and builds the bus files for each area in BUS_AREAS into the site."""
     if not BODS_KEY: raise RuntimeError("BODS_KEY is not set")
     zp = os.path.join(WORK, "buses.zip")
     out = os.path.join(WORK, "bus")
@@ -175,17 +205,24 @@ def make_buses(nap, prev):
         raise RuntimeError("the bus timetable download was not found")
     status["buses"] = {"zipBytes": os.path.getsize(zp), "downloadSeconds": int(time.time() - t0)}
     log("bus timetables downloaded:", status["buses"])
-    cmd = [sys.executable, "-I", os.path.join(here, "lib", "busexport.py"), nap, zp, "--no-cache", "--publish", SITE]
+    extra = tnds_zips(prev)
+    status["buses"]["traveline"] = [os.path.basename(p) for p in extra]
+    cmd = [sys.executable, "-I", os.path.join(here, "lib", "busexport.py"), nap, zp] + extra + ["--no-cache", "--publish", SITE]
     for name, box in BUS_AREAS.items(): cmd += ["--area", "%s=%s" % (os.path.join(out, name), ",".join(str(v) for v in box))]
-    r = subprocess.run(cmd, timeout=90 * 60)
+    r = subprocess.run(cmd, timeout=90 * 60, stdout=subprocess.PIPE, text=True)
+    print(r.stdout, flush=True)
+    status["buses"]["read"] = [l for l in r.stdout.splitlines() if ".zip: " in l]     # what each timetable source gave
     if r.returncode != 0: raise RuntimeError("the bus export failed (exit %d)" % r.returncode)
     j = json.load(open(os.path.join(SITE, "manifest.json"), encoding="utf-8"))
+    if len(extra) < len(TNDS_REGIONS):      # the source names Traveline only when both regions are in
+        j["source"] = "Bus Open Data Service (Open Government Licence v3.0) and NaPTAN"
+        json.dump(j, open(os.path.join(SITE, "manifest.json"), "w", encoding="utf-8"), indent=2)
     counts = {e["map"]: e["stops"] for e in j["files"]}
     status["buses"].update({"seconds": int(time.time() - t0), "stops": counts, "bytes": {e["name"]: e["bytes"] for e in j["files"]}})
     old = {e["map"]: e.get("stops", 0) for e in (prev or {}).get("files", [])}
     low = [n for n, m in BUS_MIN_STOPS.items() if counts.get(n, 0) < max(m * BUS_MIN_SCALE, 0.8 * old.get(n, 0))]
     if low: raise RuntimeError("the bus data looks incomplete (stops: %s, published: %s)" % (counts, old))
-    os.remove(zp)
+    for p in [zp] + extra: os.remove(p)
 
 
 def build_buses():
@@ -203,7 +240,7 @@ def build_buses():
         make_buses(naptan(), prev)
     except Exception as e:
         status["errors"].append("bus data: %s" % e); traceback.print_exc()
-        for n in BUS_FILES + ["manifest.json"]:
+        for n in BUS_FILES + TIMES_FILES + ["manifest.json"]:
             if os.path.exists(os.path.join(SITE, n)): os.remove(os.path.join(SITE, n))
         if bus_fetch(prev, True):
             status["notes"].append("kept the published bus files from %s" % prev["generated"])
