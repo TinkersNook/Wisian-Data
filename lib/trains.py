@@ -196,7 +196,7 @@ def build(snapshots, naptan_path, previous, out_path, keep_days=KEEP_DAYS, fill=
     supply every date they cover except those in [complete].
 
     A new day is held back, and the file keeps what it has, when a day of the same weekday is held from the last three weeks and the new
-    one is listed in [partial] or has fewer than 70% of its trains. The file holds the newest full day of each weekday."""
+    one is listed in [partial] or has fewer than 90% of its trains. The file holds the newest full day of each weekday."""
     st = Stations(naptan_path)
     groups = read_timetable(previous, st) if previous and os.path.exists(previous) else {}
     unmatched = collections.Counter(); unmatched_toc = collections.defaultdict(collections.Counter)
@@ -204,7 +204,7 @@ def build(snapshots, naptan_path, previous, out_path, keep_days=KEEP_DAYS, fill=
     before = collections.Counter(d for v in groups.values() for d in v)
     def falls_short(d, n):
         ref = max((c for x, c in before.items() if _same_weekday(x, d)), default=0)
-        return ref and (d in partial or n < 0.7 * ref)
+        return ref and (d in partial or n < 0.9 * ref)
     def add(paths, only_new):
         trains = read_snapshots(paths if isinstance(paths, (list, tuple)) else [paths])
         days = full_dates(trains)

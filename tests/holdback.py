@@ -37,10 +37,12 @@ def run(new, partial=()):
 
 
 run([(day(n), 100) for n in range(7)])                       # Wed 16 to Tue 22
-r = run([(day(7), 87)], partial={day(7)})                    # Wed 23, partial but over 70%
-assert r["heldBack"] == [(day(7), 87)] and day(0) in r["trainsPerDay"], r
+r = run([(day(7), 95)], partial={day(7)})                    # Wed 23, partial but over 90%
+assert r["heldBack"] == [(day(7), 95)] and day(0) in r["trainsPerDay"], r
 r = run([(day(9), 3), (day(10), 7)])                         # Christmas Day and Boxing Day
 assert [d for d, _ in r["heldBack"]] == [day(9), day(10)] and r["trainsPerDay"][day(2)] == 100, r
+r = run([(day(15), 82)])                                     # Christmas Eve, 82% of a Thursday
+assert [d for d, _ in r["heldBack"]] == [day(15)] and r["trainsPerDay"][day(1)] == 100, r
 r = run([(day(14), 98)])                                     # Wed 30, a whole day
 assert not r["heldBack"] and r["trainsPerDay"][day(14)] == 98 and day(0) not in r["trainsPerDay"], r
 assert len(r["trainsPerDay"]) == 7, r
