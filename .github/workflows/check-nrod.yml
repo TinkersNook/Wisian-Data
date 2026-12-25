@@ -1,0 +1,22 @@
+name: Check Network Rail access
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Download and summarise the timetable
+        env:
+          NROD_USER: ${{ secrets.NROD_USER }}
+          NROD_PASSWORD: ${{ secrets.NROD_PASSWORD }}
+        run: python lib/nrodcheck.py
